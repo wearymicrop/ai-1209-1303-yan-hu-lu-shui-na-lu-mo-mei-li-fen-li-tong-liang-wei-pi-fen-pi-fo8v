@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Tuple
 
-from brine_flux.pipeline import BrineFluxCoordinator
-from brine_flux.pond_state import PolicyRevNotFoundError, PondRevisionConflictError
+from brine_flux.pipeline import BrineFluxCoordinator, ReplayBudget
+from brine_flux.pond_state import (
+    PolicyRevNotFoundError,
+    PondRevisionConflictError,
+    RecoveryInProgressError,
+    ReplayBudgetExceededError,
+)
 
 
 EndpointCallable = Callable[[Dict[str, Any]], Dict[str, Any]]
@@ -30,10 +35,13 @@ class BrineRouter:
         self._specs: List[EndpointSpec] = [
             EndpointSpec("GET", "/healthz", "Service liveness and policy revision", self._healthz),
             EndpointSpec("GET", "/routes", "Registered HTTP endpoint catalog", self._routes),
-            EndpointSpec("GET", "/brine/v1/state", "Current checkpoint, quarantine, and audit state", self._state),
+            EndpointSpec("GET", "/brine/v1/state", "Current checkpoint, quarantine, recovery, and admission state", self._state),
             EndpointSpec("POST", "/brine/v1/aggregate", "Aggregate readings and commit checkpoint", self._aggregate),
             EndpointSpec("POST", "/brine/v1/verify", "Run 5-way permutation parity and balance check", self._verify),
             EndpointSpec("POST", "/brine/v1/retract", "Install membrane policy or retract committed cycle", self._retract_or_policy),
+            EndpointSpec("POST", "/brine/v1/replay", "Stream-replay normal cycles after a retraction in bounded batches", self._replay),
+            EndpointSpec("GET", "/brine/v1/prediction-admission", "System-owned gate deciding which flux predictions duty control may use", self._admission),
+            EndpointSpec("POST", "/brine/v1/predict", "Emit a flux prediction only when the admission gate allows it", self._predict),
         ]
 
     @property
@@ -64,6 +72,13 @@ class BrineRouter:
             return 200, matched.callback(payload)
         except PondRevisionConflictError as exc:
             return 409, {"err": "rev_seq_conflict", "detail": str(exc)}
+        except RecoveryInProgressError as exc:
+            return 409, {"err": "recovery_in_progress", "detail": str(exc)}
+        except ReplayBudgetExceededError as exc:
+            payload = {"err": "replay_budget_exceeded", "detail": str(exc)}
+            if exc.report is not None:
+                payload["partial_report"] = asdict(exc.report)
+            return 429, payload
         except PolicyRevNotFoundError as exc:
             return 404, {"err": "policy_rev_missing", "detail": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:
@@ -123,6 +138,32 @@ class BrineRouter:
             cycle_id=str(body["cycle_id"]),
             cause=str(body.get("cause", "http_retract")),
         )
+
+    def _replay(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        budget = None
+        budget_cfg = body.get("budget")
+        if isinstance(budget_cfg, dict):
+            budget = ReplayBudget(
+                max_batch_cycles=int(budget_cfg.get("max_batch_cycles", self._engine.replay_budget.max_batch_cycles)),
+                max_batch_ms=float(budget_cfg.get("max_batch_ms", self._engine.replay_budget.max_batch_ms)),
+                max_peak_mem_kb=float(budget_cfg.get("max_peak_mem_kb", self._engine.replay_budget.max_peak_mem_kb)),
+            )
+        report = self._engine.replay_pending_cycles(
+            session_id=body.get("session_id"),
+            max_cycles=body.get("max_cycles"),
+            budget=budget,
+            supplied_payloads=body.get("payloads"),
+        )
+        return asdict(report)
+
+    def _admission(self, _body: Dict[str, Any]) -> Dict[str, Any]:
+        return self._engine.prediction_admission().serialize()
+
+    def _predict(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        features = body.get("feature_channels", {})
+        if not isinstance(features, dict):
+            raise ValueError("feature_channels must be a JSON object")
+        return self._engine.predict_flux(features)
 
 
 def start_brine_http_server(

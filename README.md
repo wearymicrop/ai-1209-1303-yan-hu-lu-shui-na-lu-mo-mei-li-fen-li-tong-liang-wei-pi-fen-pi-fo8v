@@ -17,6 +17,8 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m brine_flux.cli demo
 PYTHONPATH=src python3 -m brine_flux.cli bench --items 2000 --batches 10
 PYTHONPATH=src python3 -m brine_flux.cli fault-replay
+# 迟到异常撤回 + 分批流式重放 + 预测准入完整故事线
+PYTHONPATH=src python3 -m brine_flux.cli recovery-demo --max-batch-cycles 1
 
 # 3. 启动本地标准库 HTTP API 服务
 PYTHONPATH=src python3 -m brine_flux.cli serve --host 127.0.0.1 --port 8000
@@ -36,10 +38,20 @@ PYTHONPATH=src python3 -m brine_flux.cli serve --host 127.0.0.1 --port 8000
 
 - `GET /healthz`：健康检查与当前活跃膜组策略版本。
 - `GET /routes`：查看全部可用端点。
-- `POST /brine/v1/aggregate`：提交采样周期并执行端到端聚合与原子落库。
+- `POST /brine/v1/aggregate`：提交采样周期并执行端到端聚合与原子落库（恢复会话开启时返回 409）。
 - `POST /brine/v1/verify`：运行五态重排等价验证与通量残差对账。
-- `GET /brine/v1/state`：查询检查点、隔离膜壳与审计记录。
-- `POST /brine/v1/retract`：发布新膜组策略版本或撤回指定 `cycle_id`。
+- `GET /brine/v1/state`：查询检查点、隔离膜壳、恢复会话、预测准入与审计记录。
+- `POST /brine/v1/retract`：发布新膜组策略版本，或精确撤回指定 `cycle_id` 并打开恢复会话。
+- `POST /brine/v1/replay`：在延迟/内存红线内分批流式重放撤回后待恢复的正常周期（触线返回 429 可续跑）。
+- `GET /brine/v1/prediction-admission`：系统裁决恢复期间哪些通量预测可用（`BLOCKED`/`RECOVERY_FALLBACK`/`UNCALIBRATED`/`READY`）及依据。
+- `POST /brine/v1/predict`：仅在准入允许时返回以干净检查点为锚点的产水通量预测。
+
+## 迟到数据撤回与恢复语义
+
+- 撤回异常周期只做标记级回滚：正常后继周期的原始载荷保留在 `cycle_payloads`，失效隔离行随废止谱系清除。
+- 分批重放以单周期常量内存流式执行，重算结果与“从未收到异常数据”的参考路径逐位一致（容差 0.0），`rev_seq` 全局单调不复用。
+- 切回旧策略时沿用该策略历史参数重新锚定，不会掉回出厂初始 `theta`。
+- 值班调压在恢复期间按准入门决策：无干净头则 `BLOCKED`；有异常前干净头则仅允许 `RECOVERY_FALLBACK` 冻结兜底预测。
 
 ## 可选容器部署
 

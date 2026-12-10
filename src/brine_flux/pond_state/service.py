@@ -5,17 +5,22 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import sqlite3
+import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .contracts import (
+    CyclePayloadRow,
     FouledHousingRow,
     MembranePolicyVersion,
     PolicyRevNotFoundError,
     PondCheckpoint,
     PondRevisionConflictError,
+    RecoveryInProgressError,
+    RecoverySession,
     ReplayReceipt,
     RetractionAuditRow,
+    RetractionResult,
 )
 
 _DDL_SCRIPT = """
@@ -60,6 +65,29 @@ CREATE TABLE IF NOT EXISTS retraction_audit_log (
     cycle_id TEXT NOT NULL,
     policy_rev TEXT NOT NULL,
     details_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cycle_payloads (
+    cycle_id TEXT PRIMARY KEY,
+    ckpt_id TEXT NOT NULL,
+    policy_rev TEXT NOT NULL,
+    rev_seq INTEGER NOT NULL,
+    start_epoch INTEGER NOT NULL,
+    end_epoch INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    pad_tail_chunk INTEGER NOT NULL,
+    readings_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_sessions (
+    session_id TEXT PRIMARY KEY,
+    retracted_cycle_id TEXT NOT NULL,
+    cut_seq INTEGER NOT NULL,
+    total_pending INTEGER NOT NULL,
+    replayed_count INTEGER NOT NULL DEFAULT 0,
+    pending_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    opened_at_epoch INTEGER NOT NULL,
+    cause TEXT NOT NULL,
+    closed_at_epoch INTEGER
 );
 """
 
@@ -160,12 +188,19 @@ class PondStateDB:
         expected_rev_seq: Optional[int],
         quarantined: Sequence[Tuple[str, str, float]] = (),
         report_meta: Optional[Dict[str, object]] = None,
+        ingest_payload: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[PondCheckpoint, bool]:
         prior = self.get_receipt(cycle_id)
         if prior is not None:
             existing_row = self._conn.execute("SELECT * FROM pond_model_checkpoints WHERE ckpt_id = ?", (prior.ckpt_id,)).fetchone()
             if existing_row is not None:
                 return self._hydrate_ckpt(existing_row), True
+
+        # A retraction with pending replay owns the lineage; fresh cycles must wait for it.
+        if self.open_recovery_session() is not None:
+            raise RecoveryInProgressError(
+                "Recovery replay is still open; new aggregation is blocked until replay completes"
+            )
 
         self.read_policy(policy_rev)
         with _immediate_tx(self._conn) as cur:
@@ -189,6 +224,26 @@ class PondStateDB:
                 "INSERT INTO replay_receipts VALUES (?, ?, ?, ?, ?)",
                 (cycle_id, ckpt_id, policy_rev, fingerprint, json.dumps(report_meta or {}, sort_keys=True)),
             )
+            if ingest_payload is not None:
+                cur.execute(
+                    "INSERT INTO cycle_payloads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(cycle_id) DO UPDATE SET ckpt_id=excluded.ckpt_id, "
+                    "policy_rev=excluded.policy_rev, rev_seq=excluded.rev_seq, "
+                    "start_epoch=excluded.start_epoch, end_epoch=excluded.end_epoch, "
+                    "chunk_size=excluded.chunk_size, pad_tail_chunk=excluded.pad_tail_chunk, "
+                    "readings_json=excluded.readings_json",
+                    (
+                        cycle_id,
+                        ckpt_id,
+                        policy_rev,
+                        new_seq,
+                        int(ingest_payload["start_epoch"]),
+                        int(ingest_payload["end_epoch"]),
+                        int(ingest_payload.get("chunk_size", 4)),
+                        1 if ingest_payload.get("pad_tail_chunk", False) else 0,
+                        json.dumps(list(ingest_payload["readings"]), sort_keys=True),
+                    ),
+                )
             cur.execute(
                 "INSERT INTO retraction_audit_log (op_type, cycle_id, policy_rev, details_json) VALUES (?, ?, ?, ?)",
                 ("CYCLE_COMMIT", cycle_id, policy_rev, json.dumps({"rev_seq": new_seq, "quarantined": len(quarantined)})),
@@ -197,22 +252,197 @@ class PondStateDB:
         return self._hydrate_ckpt(row), False
 
     def retract_cycle(self, cycle_id: str, cause: str = "late_brine_retraction") -> Optional[PondCheckpoint]:
+        """Backward-compatible retraction returning the new live head checkpoint."""
+        result = self.plan_retraction(cycle_id, cause=cause)
+        return result.head_checkpoint
+
+    def plan_retraction(self, cycle_id: str, cause: str = "late_brine_retraction") -> RetractionResult:
+        """Retract one anomalous cycle and every descendant, but retain payloads for replay.
+
+        Unlike a hard delete, downstream *normal* cycles are only marked retracted: their raw
+        payloads stay in ``cycle_payloads`` so batched replay can reconstruct them exactly as
+        they would have been had the anomalous data never arrived.
+        """
         with _immediate_tx(self._conn) as cur:
-            hit = cur.execute("SELECT rev_seq, policy_rev FROM pond_model_checkpoints WHERE cycle_id = ? AND is_retracted = 0", (cycle_id,)).fetchone()
+            hit = cur.execute(
+                "SELECT rev_seq, policy_rev FROM pond_model_checkpoints WHERE cycle_id = ? AND is_retracted = 0",
+                (cycle_id,),
+            ).fetchone()
             if hit is None:
-                return self.latest_checkpoint()
+                # Idempotent no-op: never opened a session, nothing downstream is disturbed.
+                return RetractionResult(cycle_id, None, None, 0, (), self.latest_checkpoint())
             cut_seq = int(hit[0])
+            doomed = cur.execute(
+                "SELECT cycle_id FROM pond_model_checkpoints WHERE is_retracted = 0 AND rev_seq >= ? ORDER BY rev_seq ASC",
+                (cut_seq,),
+            ).fetchall()
+            doomed_cycles = tuple(str(r[0]) for r in doomed)
             cur.execute("UPDATE pond_model_checkpoints SET is_retracted = 1 WHERE rev_seq >= ?", (cut_seq,))
             cur.execute(
                 "DELETE FROM replay_receipts WHERE ckpt_id IN (SELECT ckpt_id FROM pond_model_checkpoints WHERE rev_seq >= ?)",
                 (cut_seq,),
             )
-            cur.execute("DELETE FROM fouled_housing_quarantine WHERE cycle_id = ?", (cycle_id,))
+            # Every quarantine verdict produced by the invalidated lineage is now stale:
+            # the anomalous cycle and all its descendants must leave a clean fence table.
+            cur.execute(
+                "DELETE FROM fouled_housing_quarantine WHERE cycle_id IN "
+                "(SELECT cycle_id FROM pond_model_checkpoints WHERE rev_seq >= ?)",
+                (cut_seq,),
+            )
+            # The anomalous cycle's raw payload is invalid and must never be replayed;
+            # normal descendants keep their payloads so replay can reconstruct them exactly.
+            cur.execute("DELETE FROM cycle_payloads WHERE cycle_id = ?", (cycle_id,))
+            pending = tuple(cid for cid in doomed_cycles if cid != cycle_id)
+            session_id = f"rec-{cut_seq:05d}-{cycle_id[:14]}"
+            session: Optional[RecoverySession] = None
+            if pending:
+                cur.execute(
+                    "INSERT INTO recovery_sessions "
+                    "(session_id, retracted_cycle_id, cut_seq, total_pending, replayed_count, "
+                    "pending_json, status, opened_at_epoch, cause, closed_at_epoch) "
+                    "VALUES (?, ?, ?, ?, 0, ?, 'OPEN', ?, ?, NULL)",
+                    (session_id, cycle_id, cut_seq, len(pending), json.dumps(list(pending)), int(time.time()), cause),
+                )
+                session = RecoverySession(
+                    session_id, cycle_id, cut_seq, len(pending), 0, pending,
+                    "OPEN", int(time.time()), cause,
+                )
             cur.execute(
                 "INSERT INTO retraction_audit_log (op_type, cycle_id, policy_rev, details_json) VALUES (?, ?, ?, ?)",
-                ("CYCLE_RETRACTED", cycle_id, str(hit[1]), json.dumps({"cut_seq": cut_seq, "cause": cause})),
+                (
+                    "CYCLE_RETRACTED",
+                    cycle_id,
+                    str(hit[1]),
+                    json.dumps({"cut_seq": cut_seq, "cause": cause, "doomed_cycles": list(doomed_cycles), "replay_pending": list(pending)}),
+                ),
             )
-        return self.latest_checkpoint()
+        head = self.latest_checkpoint()
+        return RetractionResult(cycle_id, cut_seq, session, len(doomed_cycles), doomed_cycles, head)
+
+    def open_recovery_session(self) -> Optional[RecoverySession]:
+        row = self._conn.execute(
+            "SELECT * FROM recovery_sessions WHERE status = 'OPEN' ORDER BY opened_at_epoch DESC LIMIT 1"
+        ).fetchone()
+        return self._hydrate_session(row) if row is not None else None
+
+    def get_recovery_session(self, session_id: str) -> Optional[RecoverySession]:
+        row = self._conn.execute("SELECT * FROM recovery_sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return self._hydrate_session(row) if row is not None else None
+
+    def load_cycle_payload(self, cycle_id: str) -> Optional[CyclePayloadRow]:
+        row = self._conn.execute("SELECT * FROM cycle_payloads WHERE cycle_id = ?", (cycle_id,)).fetchone()
+        if row is None:
+            return None
+        return CyclePayloadRow(
+            cycle_id=str(row[0]),
+            ckpt_id=str(row[1]),
+            policy_rev=str(row[2]),
+            rev_seq=int(row[3]),
+            start_epoch=int(row[4]),
+            end_epoch=int(row[5]),
+            chunk_size=int(row[6]),
+            pad_tail_chunk=bool(row[7]),
+            readings=list(json.loads(row[8])),
+        )
+
+    def save_cycle_payload(self, payload: CyclePayloadRow) -> None:
+        with _immediate_tx(self._conn) as cur:
+            cur.execute(
+                "INSERT INTO cycle_payloads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cycle_id) DO UPDATE SET ckpt_id=excluded.ckpt_id, "
+                "policy_rev=excluded.policy_rev, rev_seq=excluded.rev_seq, "
+                "start_epoch=excluded.start_epoch, end_epoch=excluded.end_epoch, "
+                "chunk_size=excluded.chunk_size, pad_tail_chunk=excluded.pad_tail_chunk, "
+                "readings_json=excluded.readings_json",
+                (
+                    payload.cycle_id,
+                    payload.ckpt_id,
+                    payload.policy_rev,
+                    payload.rev_seq,
+                    payload.start_epoch,
+                    payload.end_epoch,
+                    payload.chunk_size,
+                    1 if payload.pad_tail_chunk else 0,
+                    json.dumps(list(payload.readings), sort_keys=True),
+                ),
+            )
+
+    def record_replayed_checkpoint(
+        self,
+        *,
+        session_id: str,
+        cycle_id: str,
+        policy_rev: str,
+        theta: Sequence[float],
+        offset_lmh: float,
+        valid_count: int,
+        fingerprint: str,
+        quarantined: Sequence[Tuple[str, str, float]],
+        report_meta: Dict[str, object],
+    ) -> PondCheckpoint:
+        """Commit one replayed cycle against the clean live head and advance the session."""
+        with _immediate_tx(self._conn) as cur:
+            sess = cur.execute("SELECT * FROM recovery_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if sess is None:
+                raise KeyError(f"recovery session missing: {session_id}")
+            if str(sess[6]) != "OPEN":
+                raise RecoveryInProgressError(f"recovery session {session_id} is not open")
+            pending = list(json.loads(str(sess[5])))
+            if cycle_id not in pending:
+                raise KeyError(f"cycle {cycle_id} is not pending in session {session_id}")
+            top = cur.execute(
+                "SELECT ckpt_id, rev_seq FROM pond_model_checkpoints WHERE is_retracted = 0 ORDER BY rev_seq DESC LIMIT 1"
+            ).fetchone()
+            prev_id = str(top[0]) if top is not None else None
+            max_seq = int(cur.execute("SELECT COALESCE(MAX(rev_seq), 0) FROM pond_model_checkpoints").fetchone()[0])
+            new_seq = max_seq + 1
+            ckpt_id = f"pond-{new_seq:05d}-{cycle_id[:14]}"
+            cur.execute(
+                "INSERT INTO pond_model_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (ckpt_id, new_seq, policy_rev, json.dumps([float(v) for v in theta]), float(offset_lmh), int(valid_count), cycle_id, prev_id),
+            )
+            cur.executemany(
+                "INSERT INTO fouled_housing_quarantine (cycle_id, housing_id, policy_rev, tag_reason, z_value) VALUES (?, ?, ?, ?, ?)",
+                [(cycle_id, hid, policy_rev, reason, float(zv)) for hid, reason, zv in quarantined],
+            )
+            meta = dict(report_meta)
+            meta["replayed_from_session"] = session_id
+            cur.execute(
+                "INSERT INTO replay_receipts VALUES (?, ?, ?, ?, ?)",
+                (cycle_id, ckpt_id, policy_rev, fingerprint, json.dumps(meta, sort_keys=True)),
+            )
+            pending.remove(cycle_id)
+            replayed = int(sess[4]) + 1
+            status = "COMPLETED" if not pending else "OPEN"
+            closed_at = int(time.time()) if not pending else None
+            cur.execute(
+                "UPDATE recovery_sessions SET replayed_count = ?, pending_json = ?, status = ?, closed_at_epoch = ? "
+                "WHERE session_id = ?",
+                (replayed, json.dumps(pending), status, closed_at, session_id),
+            )
+            cur.execute(
+                "INSERT INTO retraction_audit_log (op_type, cycle_id, policy_rev, details_json) VALUES (?, ?, ?, ?)",
+                ("CYCLE_REPLAYED", cycle_id, policy_rev, json.dumps({"session_id": session_id, "rev_seq": new_seq, "status": status})),
+            )
+        row = self._conn.execute("SELECT * FROM pond_model_checkpoints WHERE ckpt_id = ?", (ckpt_id,)).fetchone()
+        return self._hydrate_ckpt(row)
+
+    def list_live_cycle_ids(self) -> List[str]:
+        rows = self._conn.execute(
+            "SELECT cycle_id FROM pond_model_checkpoints WHERE is_retracted = 0 ORDER BY rev_seq ASC"
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def history_policy_revs(self) -> List[str]:
+        rows = self._conn.execute("SELECT DISTINCT policy_rev FROM pond_model_checkpoints ORDER BY policy_rev ASC").fetchall()
+        return [str(r[0]) for r in rows]
+
+    def latest_checkpoint_for_policy(self, policy_rev: str, include_retracted: bool = False) -> Optional[PondCheckpoint]:
+        flt = "WHERE policy_rev = ?" + ("" if include_retracted else " AND is_retracted = 0")
+        row = self._conn.execute(
+            f"SELECT * FROM pond_model_checkpoints {flt} ORDER BY rev_seq DESC LIMIT 1", (policy_rev,)
+        ).fetchone()
+        return self._hydrate_ckpt(row) if row is not None else None
 
     def quarantined_housings(self) -> List[FouledHousingRow]:
         rows = self._conn.execute("SELECT * FROM fouled_housing_quarantine ORDER BY row_id ASC").fetchall()
@@ -246,4 +476,19 @@ class PondStateDB:
             cycle_id=str(row[6]),
             prev_ckpt_id=row[7],
             is_retracted=bool(row[8]),
+        )
+
+    @staticmethod
+    def _hydrate_session(row: Tuple) -> RecoverySession:
+        pending = tuple(str(cid) for cid in json.loads(str(row[5])))
+        return RecoverySession(
+            session_id=str(row[0]),
+            retracted_cycle_id=str(row[1]),
+            cut_seq=int(row[2]),
+            total_pending=int(row[3]),
+            replayed_count=int(row[4]),
+            pending_cycle_ids=pending,
+            status=str(row[6]),
+            opened_at_epoch=int(row[7]),
+            cause=str(row[8]),
         )

@@ -16,7 +16,7 @@ pond_state (M6)
                                 └─> permeate_check (M7)
 ```
 
-- `pond_state`：基于 SQLite WAL 与显式 `BEGIN IMMEDIATE` 事务管理膜组策略版本、检查点快照、幂等提交回执、结垢隔离膜壳清单与撤回审计日志。
+- `pond_state`：基于 SQLite WAL 与显式 `BEGIN IMMEDIATE` 事务管理膜组策略版本、检查点快照、幂等提交回执、结垢隔离膜壳清单、周期原始载荷、恢复会话与撤回审计日志。
 - `saline_feed`：负责卤水采样微批接入、空槽填充掩码、未来时间戳阻断与迟到记录隔离，并按 `(housing_id, captured_at, reading_key)` 规范排序切块。
 - `ion_ratio`：按 `pond_state` 中的 `policy_rev` 执行有理数精确中心化与缩放，隔离 `-88888.0`/`NaN` 缺失哨兵、防零方差除零并稳健处理 `1e120`/`1e-120` 极端量级。
 - `membrane_fold`：基于精确有理数 `Fraction` 累加跨膜壳充分统计量（样本数、特征一阶/二阶中心矩、梯度有理和与残差平方和），仅在输出边界量化为双精度浮点，彻底消除顺序与批大小漂移。
@@ -27,6 +27,16 @@ pond_state (M6)
 ## 3. 版本状态传播机制
 
 每次聚合周期由 `pond_state` 提供当前激活的 `policy_rev` 与修订序号 `rev_seq`。`saline_feed`、`ion_ratio` 与 `membrane_fold` 逐层绑定并校验 `policy_rev`；`flux_stepper` 在策略升级时触发缓冲清空并记录切换事件；`fouling_fence` 产出的隔离膜壳记录随新模型参数原子写入 SQLite WAL 账本。
+
+切回历史 `policy_rev` 时，协调器通过 `latest_checkpoint_for_policy` 取回该版本最近存活检查点重新锚定 `theta`/偏置，仅对从未校准过的策略使用出厂初始参数，避免预测静默掉回初始水平。
+
+## 3.1 迟到异常撤回与分批重放
+
+1. `retract` 仅把异常周期及其后继标记为 `is_retracted`，正常周期载荷留在 `cycle_payloads`，并清理整条废止谱系的隔离行与异常周期载荷，随后在 `recovery_sessions` 打开一条 OPEN 会话。
+2. `replay` 以流式单周期工作集重算待恢复周期：每个周期独立走 `saline_feed → ion_ratio → membrane_fold → fouling_fence → flux_stepper` 全链路，在干净检查点上以新的单调 `rev_seq` 原子落库，峰值内存不随待重放周期数增长。
+3. 每批受 `ReplayBudget`（批周期数、批延迟毫秒、峰值内存 KB）约束；触线时已完成周期保留、会话保持 OPEN，客户端续跑即可，值班调压无需等待整段重放。
+4. 重放对账采用三重保障：规范行指纹一致、独立 `chunk_size=N` 影子路径重算、精确有理数带来的逐位 `theta`/偏置比对，确保结果等价于异常数据从未到达。
+5. 恢复期间预测准入门由系统持有：`BLOCKED`（无干净头）、`RECOVERY_FALLBACK`（冻结到异常前检查点）、`UNCALIBRATED`（策略无历史检查点）、`READY`（恢复关闭且已校准），调压侧只读裁决与依据，不自行选择预测来源。
 
 ## 4. 二期演进边界
 

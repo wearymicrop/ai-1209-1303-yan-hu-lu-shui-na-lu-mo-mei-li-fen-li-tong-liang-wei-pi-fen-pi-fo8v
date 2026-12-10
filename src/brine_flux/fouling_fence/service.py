@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 from brine_flux.membrane_fold.contracts import HousingRationalFold, MembraneFoldResult
 from brine_flux.membrane_fold.service import MembraneRationalFolder
